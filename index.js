@@ -1,7 +1,7 @@
 import "./settings.js";
 import main from '#main';
 import events from '#events';
-import makeWASocket, { Browsers, makeCacheableSignalKeyStore, useMultiFileAuthState, fetchLatestBaileysVersion, jidDecode, DisconnectReason } from 'baileys';
+import makeWASocket, { Browsers, makeCacheableSignalKeyStore, useMultiFileAuthState, fetchLatestWaWebVersion, fetchLatestBaileysVersion, jidDecode, DisconnectReason } from 'baileys';
 import pino from "pino";
 import qrcode from "qrcode-terminal";
 import chalk from "chalk";
@@ -116,7 +116,23 @@ function clearSession() {
   }
 }
 
-const envPhone = process.env.PAIRING_NUMBER || process.env.PHONE_NUMBER || "";
+function cleanupIncompleteSession() {
+  const sessionDir = path.join(global.sessionsDir, 'Owner');
+  const credsFile = path.join(sessionDir, 'creds.json');
+  if (!fs.existsSync(credsFile)) return;
+  try {
+    const creds = JSON.parse(fs.readFileSync(credsFile, 'utf8'));
+    if (!creds?.registered) {
+      fs.rmSync(sessionDir, { recursive: true, force: true });
+    }
+  } catch {
+    fs.rmSync(sessionDir, { recursive: true, force: true });
+  }
+}
+
+cleanupIncompleteSession();
+
+const envPhone = process.env.PAIRING_NUMBER || process.env.PHONE_NUMBER || process.env.WA_PHONE_NUMBER || "";
 const hasTTY = Boolean(process.stdin.isTTY);
 const credsExist = fs.existsSync(path.join(global.sessionsDir, 'Owner', 'creds.json'));
 
@@ -160,6 +176,19 @@ let isRestarting = false;
 let pairingCodeGenerated = false;
 const retriesLimit = 15;
 
+const BAILEYS_WA_VERSION = [2, 3000, 1056409569];
+
+async function resolveBaileysVersion() {
+  try {
+    const fetcher = typeof fetchLatestWaWebVersion === 'function' ? fetchLatestWaWebVersion : fetchLatestBaileysVersion;
+    const { version } = await fetcher();
+    if (Array.isArray(version) && version.length === 3) {
+      return version;
+    }
+  } catch {}
+  return BAILEYS_WA_VERSION;
+}
+
 async function warmupGroups(sock) {
   try {
     const allChats = db.getChat()
@@ -186,30 +215,26 @@ export async function startBot() {
   isRestarting = true;
   pairingCodeGenerated = false;
   bootTime = Date.now();
-  const { state, saveCreds: saveCredsDB } = await useMultiFileAuthState(path.join(global.sessionsDir, 'Owner'));
+  const sessionDir = path.join(global.sessionsDir, 'Owner');
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const { state, saveCreds: saveCredsDB } = await useMultiFileAuthState(sessionDir);
   let saveCredsTimer = null;
   const saveCreds = () => { clearTimeout(saveCredsTimer); saveCredsTimer = setTimeout(saveCredsDB, 2000); };
   console.info = () => {};
   console.debug = () => {};
 
-  let waVersion = [2, 3000, 1029030078];
-  try {
-    const { version, isLatest } = await fetchLatestBaileysVersion();
-    log.info(`WA Version obtenida: ${version.join('.')} (isLatest: ${isLatest})`);
-    if (Array.isArray(version) && version.length === 3) waVersion = version;
-  } catch (e) {
-    log.warn(`Falló fetchLatestBaileysVersion (${e?.message || e}), usando respaldo: ${waVersion.join('.')}`);
-  }
+  const waVersion = await resolveBaileysVersion();
+  log.info(`WA Version: ${waVersion.join('.')}`);
 
   const sock = makeWASocket({
     version: waVersion,
     logger: pino({ level: 'silent' }),
-    browser: Browsers.windows('Chrome'),
+    browser: Browsers.ubuntu('Chrome'),
     printQRInTerminal: false,
     auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) },
     markOnlineOnConnect: false,
     syncFullHistory: false,
-    generateHighQualityLinkPreview: true,
+    generateHighQualityLinkPreview: false,
     shouldIgnoreJid: (jid) => jid.endsWith('@broadcast'),
     keepAliveIntervalMs: 25_000,
     getMessage: async (key) => msgStore.get(key.remoteJid + ':' + key.id),
@@ -230,17 +255,17 @@ export async function startBot() {
   if (opcion === "2" && !state.creds.registered) {
     setTimeout(async () => {
       try {
-        if (!state.creds.registered && sock.ws?.isOpen) {
+        if (!state.creds.registered && global.sock === sock) {
           const pairing = await sock.requestPairingCode(phoneNumber);
           const codeBot = pairing?.match(/.{1,4}/g)?.join("-") || pairing;
           pairingCodeGenerated = true;
           console.log(chalk.bold.white(chalk.bgMagenta(`Código de emparejamiento:`)), chalk.bold.white(chalk.white(codeBot)));
-          console.log(chalk.cyan(`Tenés 60 segundos para ingresarlo en WhatsApp antes de que se genere uno nuevo...`));
+          console.log(chalk.cyan(`Tenés 60 segundos para ingresarlo en WhatsApp...`));
         }
       } catch (err) {
         console.log(chalk.red("Error al generar código:"), err?.message || err);
       }
-    }, 3000);
+    }, 2000);
   }
 
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
