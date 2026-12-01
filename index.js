@@ -190,10 +190,15 @@ export async function startBot() {
   const saveCreds = () => { clearTimeout(saveCredsTimer); saveCredsTimer = setTimeout(saveCredsDB, 2000); };
   console.info = () => {};
   console.debug = () => {};
+
+  // 1. Obtener la versión actual dinámicamente (soluciona el error 405)
+  const { version } = await fetchLatestBaileysVersion();
+
   const sock = makeWASocket({
-    version: [2, 3000, 1044006379],
+    version,
     logger: pino({ level: 'silent' }),
-    browser: Browsers.macOS('Chrome'),
+    // 2. Ubuntu/Chrome suele ser más estable que macOS para pairing code en servidores Linux
+    browser: Browsers.ubuntu('Chrome'),
     printQRInTerminal: false,
     auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) },
     markOnlineOnConnect: false,
@@ -219,13 +224,14 @@ export async function startBot() {
   if (opcion === "2" && !state.creds.registered) {
     setTimeout(async () => {
       try {
-        if (!state.creds.registered) {
+        // 3. Verificar que el socket siga abierto antes de pedir el código (evita el error 428)
+        if (!state.creds.registered && sock.ws?.isOpen) {
           const pairing = await sock.requestPairingCode(phoneNumber);
           const codeBot = pairing?.match(/.{1,4}/g)?.join("-") || pairing;
           console.log(chalk.bold.white(chalk.bgMagenta(`Código de emparejamiento:`)), chalk.bold.white(chalk.white(codeBot)));
         }
       } catch (err) {
-        console.log(chalk.red("Error al generar código:"), err);
+        console.log(chalk.red("Error al generar código:"), err?.message || err);
       }
     }, 3000);
   }
