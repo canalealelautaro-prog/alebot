@@ -320,7 +320,6 @@ export async function startBot() {
         clearSession();
         process.exit(1);
       }
-      // Si ya se generó un pairing code y no está registrado, esperar 60s para no invalidarlo
       const delay = (pairingCodeGenerated && !state.creds.registered) ? 60000 : Math.min(3000 * reconexion, 30000);
       const reasonMessages = {
         [DisconnectReason.connectionLost]: "Se perdió la conexión al servidor, intentando reconectar...",
@@ -346,4 +345,3 @@ cleanCache();
   startDiscord().catch((e) => console.error('[ Discord ] No se pudo iniciar:', e.message));
   await startBot();
 })();
-```[cite: 20]
