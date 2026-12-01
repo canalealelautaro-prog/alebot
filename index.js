@@ -136,8 +136,6 @@ if (methodCodeQR) {
   }
 } else if (!credsExist) {
   if (!hasTTY) {
-    // No hay terminal interactiva disponible (ej. Railway u otro hosting sin consola).
-    // Se usa código QR por defecto para no quedar esperando una respuesta que nunca llega.
     console.log(chalk.yellow('[ ⚠ ] No se detectó una terminal interactiva. Se usará vinculación por código QR automáticamente.'));
     console.log(chalk.yellow('[ ⚠ ] Si preferís vincular con número de teléfono, definí la variable de entorno PAIRING_NUMBER.'));
     opcion = "1";
@@ -159,7 +157,9 @@ let bootTime = Date.now();
 let reconexion = 0;
 let botReady = false;
 let isRestarting = false;
+let pairingCodeGenerated = false;
 const retriesLimit = 15;
+
 async function warmupGroups(sock) {
   try {
     const allChats = db.getChat()
@@ -184,6 +184,7 @@ async function warmupGroups(sock) {
 export async function startBot() {
   if (isRestarting) return;
   isRestarting = true;
+  pairingCodeGenerated = false;
   bootTime = Date.now();
   const { state, saveCreds: saveCredsDB } = await useMultiFileAuthState(path.join(global.sessionsDir, 'Owner'));
   let saveCredsTimer = null;
@@ -191,14 +192,19 @@ export async function startBot() {
   console.info = () => {};
   console.debug = () => {};
 
-  // 1. Obtener la versión actual dinámicamente (soluciona el error 405)
-  const { version } = await fetchLatestBaileysVersion();
+  let waVersion = [2, 3000, 1029030078];
+  try {
+    const { version, isLatest } = await fetchLatestBaileysVersion();
+    log.info(`WA Version obtenida: ${version.join('.')} (isLatest: ${isLatest})`);
+    if (Array.isArray(version) && version.length === 3) waVersion = version;
+  } catch (e) {
+    log.warn(`Falló fetchLatestBaileysVersion (${e?.message || e}), usando respaldo: ${waVersion.join('.')}`);
+  }
 
   const sock = makeWASocket({
-    version,
+    version: waVersion,
     logger: pino({ level: 'silent' }),
-    // 2. Ubuntu/Chrome suele ser más estable que macOS para pairing code en servidores Linux
-    browser: Browsers.ubuntu('Chrome'),
+    browser: Browsers.windows('Chrome'),
     printQRInTerminal: false,
     auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) },
     markOnlineOnConnect: false,
@@ -224,11 +230,12 @@ export async function startBot() {
   if (opcion === "2" && !state.creds.registered) {
     setTimeout(async () => {
       try {
-        // 3. Verificar que el socket siga abierto antes de pedir el código (evita el error 428)
         if (!state.creds.registered && sock.ws?.isOpen) {
           const pairing = await sock.requestPairingCode(phoneNumber);
           const codeBot = pairing?.match(/.{1,4}/g)?.join("-") || pairing;
+          pairingCodeGenerated = true;
           console.log(chalk.bold.white(chalk.bgMagenta(`Código de emparejamiento:`)), chalk.bold.white(chalk.white(codeBot)));
+          console.log(chalk.cyan(`Tenés 60 segundos para ingresarlo en WhatsApp antes de que se genere uno nuevo...`));
         }
       } catch (err) {
         console.log(chalk.red("Error al generar código:"), err?.message || err);
@@ -267,7 +274,7 @@ export async function startBot() {
 
   sock.ev.on("connection.update", async (update) => {
     const { qr, connection, lastDisconnect, isNewLogin, receivedPendingNotifications } = update;
-   if (qr) {
+    if (qr) {
       if (opcion == '1' || methodCodeQR) {
         console.log(chalk.green.bold("[ ✿ ] Escanea este código QR"));
         qrcode.generate(qr, { small: true });
@@ -277,6 +284,7 @@ export async function startBot() {
       bootTime = Date.now();
       reconexion = 0;
       isRestarting = false;
+      pairingCodeGenerated = false;
       const userName = sock.user.name || "Desconocido";
       log.success(`[ ✿ ]  Conectado a: ${userName}`);
       if (!botReady) {
@@ -312,7 +320,8 @@ export async function startBot() {
         clearSession();
         process.exit(1);
       }
-      const delay = Math.min(3000 * reconexion, 30000);
+      // Si ya se generó un pairing code y no está registrado, esperar 60s para no invalidarlo
+      const delay = (pairingCodeGenerated && !state.creds.registered) ? 60000 : Math.min(3000 * reconexion, 30000);
       const reasonMessages = {
         [DisconnectReason.connectionLost]: "Se perdió la conexión al servidor, intentando reconectar...",
         [DisconnectReason.connectionClosed]: "Conexión cerrada, intentando reconectarse...",
@@ -320,7 +329,7 @@ export async function startBot() {
         [DisconnectReason.timedOut]: "Tiempo de conexión agotado, intentando reconectarse...",
         [DisconnectReason.badSession]: "Sesión inválida, limpiando y reconectando...",
       };
-      log.warn(reasonMessages[reason] || `Desconexión (${reason}), reconectando en ${delay / 1000}s...`);
+      log.warn(`${reasonMessages[reason] || `Desconexión (${reason})`}, reconectando en ${delay / 1000}s...`);
       isRestarting = false;
       setTimeout(startBot, delay);
     }
@@ -337,3 +346,4 @@ cleanCache();
   startDiscord().catch((e) => console.error('[ Discord ] No se pudo iniciar:', e.message));
   await startBot();
 })();
+```[cite: 20]
