@@ -1,7 +1,15 @@
 import "./settings.js";
 import main from '#main';
 import events from '#events';
-import makeWASocket, { Browsers, makeCacheableSignalKeyStore, useMultiFileAuthState, fetchLatestWaWebVersion, fetchLatestBaileysVersion, jidDecode, DisconnectReason } from 'baileys';
+import makeWASocket, {
+  Browsers,
+  makeCacheableSignalKeyStore,
+  useMultiFileAuthState,
+  fetchLatestWaWebVersion,
+  fetchLatestBaileysVersion,
+  jidDecode,
+  DisconnectReason
+} from 'baileys';
 import pino from "pino";
 import qrcode from "qrcode-terminal";
 import chalk from "chalk";
@@ -27,6 +35,7 @@ let phoneNumber = "";
 let phoneInput = "";
 const methodCodeQR = process.argv.includes("--qr");
 const methodCode = process.argv.includes("code");
+
 function normalizePhone(input) {
   let s = String(input).replace(/\D/g, '');
   if (!s) return '';
@@ -37,17 +46,17 @@ function normalizePhone(input) {
   return s;
 }
 
-const { say } = cfonts
-console.log(chalk.magentaBright('\n❀ Iniciando...'))
-  say('Yuki Suou', {
-  align: 'center',           
-  gradient: ['red', 'blue'] 
-})
-  say('Made with love by Destroy', {
+const { say } = cfonts;
+console.log(chalk.magentaBright('\n❀ Iniciando...'));
+say('Yuki Suou', {
+  align: 'center',
+  gradient: ['red', 'blue']
+});
+say('Made with love by Destroy', {
   font: 'console',
   align: 'center',
   gradient: ['blue', 'magenta']
-})
+});
 
 const botTypes = [
   { name: 'SubBot', folder: path.join(global.sessionsDir, 'Subs'), starter: startSubBot },
@@ -171,42 +180,61 @@ if (methodCodeQR) {
 
 let bootTime = Date.now();
 let reconexion = 0;
+let badSessionCount = 0;
 let botReady = false;
 let isRestarting = false;
 let pairingCodeGenerated = false;
 const retriesLimit = 15;
 
-const BAILEYS_WA_VERSION = [2, 3000, 1056409569];
+const FALLBACK_WA_VERSION = [2, 3000, 1027934701];
 
 async function resolveBaileysVersion() {
-  try {
-    const fetcher = typeof fetchLatestWaWebVersion === 'function' ? fetchLatestWaWebVersion : fetchLatestBaileysVersion;
-    const { version } = await fetcher();
-    if (Array.isArray(version) && version.length === 3) {
-      return version;
+  // 1. Priorizar GitHub de Baileys (funciona sin bloqueos desde Railway)
+  if (typeof fetchLatestBaileysVersion === 'function') {
+    try {
+      const { version, isLatest } = await fetchLatestBaileysVersion();
+      if (Array.isArray(version) && version.length === 3) {
+        log.info(`WA Version (Baileys): ${version.join('.')} (latest: ${isLatest})`);
+        return version;
+      }
+    } catch (e) {
+      log.warn(`fetchLatestBaileysVersion falló: ${e?.message || e}`);
     }
-  } catch {}
-  return BAILEYS_WA_VERSION;
+  }
+  // 2. Respaldo directo contra WA Web
+  if (typeof fetchLatestWaWebVersion === 'function') {
+    try {
+      const { version } = await fetchLatestWaWebVersion();
+      if (Array.isArray(version) && version.length === 3) {
+        log.info(`WA Version (Web): ${version.join('.')}`);
+        return version;
+      }
+    } catch {}
+  }
+  log.warn(`Usando versión WA de respaldo: ${FALLBACK_WA_VERSION.join('.')}`);
+  return FALLBACK_WA_VERSION;
 }
 
 async function warmupGroups(sock) {
   try {
-    const allChats = db.getChat()
-    const chatIds = allChats.map(c => c.id).filter(id => typeof id === 'string' && id.endsWith('@g.us')).slice(0, 50)
-    if (!chatIds.length) return
-    console.log(chalk.gray(`[ ✿ ] Precargando metadata de ${chatIds.length} grupos...`))
-    const t = Date.now()
-    const batches = []
+    const allChats = db.getChat();
+    const chatIds = allChats.map(c => c.id).filter(id => typeof id === 'string' && id.endsWith('@g.us')).slice(0, 50);
+    if (!chatIds.length) return;
+    console.log(chalk.gray(`[ ✿ ] Precargando metadata de ${chatIds.length} grupos...`));
+    const t = Date.now();
+    const batches = [];
     for (let i = 0; i < chatIds.length; i += 10) {
-      batches.push(chatIds.slice(i, i + 10))
+      batches.push(chatIds.slice(i, i + 10));
     }
     await Promise.allSettled(batches.map(batch => Promise.allSettled(batch.map(async id => {
-    try {
-    const meta = await sock.groupMetadata(id)
-    if (meta) setCachedMeta(id, meta) } catch {}}))))
-    console.log(chalk.gray(`[ ✿ ] Warmup completado en ${Date.now() - t}ms`))
+      try {
+        const meta = await sock.groupMetadata(id);
+        if (meta) setCachedMeta(id, meta);
+      } catch {}
+    }))));
+    console.log(chalk.gray(`[ ✿ ] Warmup completado en ${Date.now() - t}ms`));
   } catch (e) {
-    console.log(chalk.gray(`[ ✿ ] warmupGroups → ${e?.message || e}`))
+    console.log(chalk.gray(`[ ✿ ] warmupGroups → ${e?.message || e}`));
   }
 }
 
@@ -217,31 +245,40 @@ export async function startBot() {
   bootTime = Date.now();
   const sessionDir = path.join(global.sessionsDir, 'Owner');
   fs.mkdirSync(sessionDir, { recursive: true });
-  const { state, saveCreds: saveCredsDB } = await useMultiFileAuthState(sessionDir);
-  let saveCredsTimer = null;
-  const saveCreds = () => { clearTimeout(saveCredsTimer); saveCredsTimer = setTimeout(saveCredsDB, 2000); };
+  const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
+
   console.info = () => {};
   console.debug = () => {};
 
   const waVersion = await resolveBaileysVersion();
-  log.info(`WA Version: ${waVersion.join('.')}`);
 
   const sock = makeWASocket({
     version: waVersion,
-    logger: pino({ level: 'silent' }),
+    logger: pino({ level: 'error' }),
     browser: Browsers.ubuntu('Chrome'),
-    printQRInTerminal: false,
-    auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) },
+    auth: {
+      creds: state.creds,
+      keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })),
+    },
     markOnlineOnConnect: false,
     syncFullHistory: false,
     generateHighQualityLinkPreview: false,
     shouldIgnoreJid: (jid) => jid.endsWith('@broadcast'),
     keepAliveIntervalMs: 25_000,
+    connectTimeoutMs: 60_000,
+    defaultQueryTimeoutMs: 60_000,
     getMessage: async (key) => msgStore.get(key.remoteJid + ':' + key.id),
   });
 
   global.sock = sock;
-  sock.ev.on("creds.update", saveCreds);
+  sock.ev.on("creds.update", async () => {
+    try {
+      await saveCreds();
+    } catch (e) {
+      log.error(`Error guardando credenciales: ${e?.message || e}`);
+    }
+  });
+
   sock.sendText = (jid, text, quoted = "", options) => sock.sendMessage(jid, { text, ...options }, { quoted });
   sock.decodeJid = (jid) => {
     if (!jid) return jid;
@@ -265,7 +302,7 @@ export async function startBot() {
       } catch (err) {
         console.log(chalk.red("Error al generar código:"), err?.message || err);
       }
-    }, 2000);
+    }, 3000);
   }
 
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
@@ -308,22 +345,30 @@ export async function startBot() {
     if (connection === "open") {
       bootTime = Date.now();
       reconexion = 0;
+      badSessionCount = 0;
       isRestarting = false;
       pairingCodeGenerated = false;
-      const userName = sock.user.name || "Desconocido";
+      await saveCreds();
+      const userName = sock.user?.name || "Desconocido";
       log.success(`[ ✿ ]  Conectado a: ${userName}`);
       if (!botReady) {
         botReady = true;
         warmupGroups(sock);
       }
     }
-    if (isNewLogin) log.info("Nuevo dispositivo detectado");
+    if (isNewLogin) {
+      log.info("Nuevo dispositivo detectado");
+      await saveCreds();
+    }
     if (receivedPendingNotifications === true) {
       log.warn("Por favor espere aproximadamente 1 minuto...");
       sock.ev.flush();
     }
     if (connection === "close") {
       const reason = lastDisconnect?.error?.output?.statusCode || 0;
+      const errorMsg = lastDisconnect?.error?.message || '';
+      log.warn(`Conexión cerrada — código: ${reason} (${errorMsg})`);
+
       if ([DisconnectReason.loggedOut, DisconnectReason.forbidden, DisconnectReason.multideviceMismatch].includes(reason)) {
         log.warn(`Principal desvinculado (${reason}) — limpiando sesión y reiniciando...`);
         botReady = false;
@@ -331,27 +376,39 @@ export async function startBot() {
         clearSession();
         process.exit(1);
       }
+
+      if (reason === DisconnectReason.badSession) {
+        badSessionCount++;
+        if (badSessionCount >= 3) {
+          log.error(`Sesión corrupta tras 3 intentos — limpiando sesión y reiniciando...`);
+          botReady = false;
+          isRestarting = false;
+          clearSession();
+          process.exit(1);
+        }
+      }
+
       if (reason === DisconnectReason.connectionReplaced) {
         log.warn("Conexión reemplazada — cerrá la otra sesión antes de reconectar.");
         isRestarting = false;
         return;
       }
+
       reconexion++;
       if (reconexion > retriesLimit) {
-        log.error(`Demasiados reintentos (${retriesLimit}) — sesión posiblemente corrupta, limpiando...`);
+        log.error(`Demasiados reintentos (${retriesLimit}) — reiniciando proceso sin borrar credenciales...`);
         botReady = false;
-        reconexion = 0;
         isRestarting = false;
-        clearSession();
         process.exit(1);
       }
+
       const delay = (pairingCodeGenerated && !state.creds.registered) ? 60000 : Math.min(3000 * reconexion, 30000);
       const reasonMessages = {
         [DisconnectReason.connectionLost]: "Se perdió la conexión al servidor, intentando reconectar...",
         [DisconnectReason.connectionClosed]: "Conexión cerrada, intentando reconectarse...",
         [DisconnectReason.restartRequired]: "Es necesario reiniciar...",
         [DisconnectReason.timedOut]: "Tiempo de conexión agotado, intentando reconectarse...",
-        [DisconnectReason.badSession]: "Sesión inválida, limpiando y reconectando...",
+        [DisconnectReason.badSession]: "Sesión inválida, reintentando...",
       };
       log.warn(`${reasonMessages[reason] || `Desconexión (${reason})`}, reconectando en ${delay / 1000}s...`);
       isRestarting = false;
