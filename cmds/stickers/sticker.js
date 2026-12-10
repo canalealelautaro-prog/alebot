@@ -13,6 +13,21 @@ import exif from '#core/exif';
 import db from '#db';
 const { writeExif } = exif;
 
+const ensureBuffer = async (data) => {
+  if (!data) return Buffer.alloc(0);
+  if (Buffer.isBuffer(data)) return data;
+  if (data instanceof Uint8Array) return Buffer.from(data);
+  if (data instanceof ArrayBuffer) return Buffer.from(new Uint8Array(data));
+  if (typeof data === 'object' && (typeof data[Symbol.asyncIterator] === 'function' || typeof data.pipe === 'function')) {
+    const chunks = [];
+    for await (const chunk of data) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  }
+  return Buffer.from(data);
+};
+
 export default {
   command: ['sticker', 's'],
   category: 'stickers',
@@ -22,7 +37,7 @@ export default {
       if (args[0] === '-list') {
         let helpText = `ꕥ Lista de Formas y Efectos Disponibles para *imagen*:\n\n✦ *Formas:*\n- -c : Crea un sticker circular\n- -t : Crea un sticker triangular\n- -s : Crea un sticker con forma de estrella\n- -r : Crea un sticker con esquinas redondeadas\n- -h : Crea un sticker hexagonal\n- -d : Crea un sticker con forma de diamante\n- -f : Crea un sticker con un marco\n- -b : Crea un sticker con un borde\n- -w : Crea un sticker con forma de onda\n- -m : Crea un sticker espejado\n- -o : Crea un sticker octogonal\n- -y : Crea un sticker pentagonal\n- -e : Crea un sticker elíptico\n- -z : Crea un sticker en forma de cruz\n- -v : Crea un sticker con forma de corazón\n- -x : Crea un sticker expandido (cover)\n- -i : Crea un sticker expandido (contain)\n\n✧ *Efectos:*\n- -blur : Aplica un efecto de desenfoque\n- -sepia : Aplica un efecto sepia\n- -sharpen : Aplica un efecto de nitidez\n- -brighten : Aumenta el brillo\n- -darken : Disminuye el brillo\n- -invert : Invierte los colores\n- -grayscale : Aplica escala de grises\n- -rotate90 : Rota la imagen 90 grados\n- -rotate180 : Rota la imagen 180 grados\n- -flip : Invierte la imagen horizontalmente\n- -flop : Invierte la imagen verticalmente\n- -normalice : Normaliza la imagen\n- -negate : Negatiza la imagen\n- -tint : Aplica un tinte de color a la imagen (rojo por defecto)\n- -nosound : En videos, no conserva el audio (por defecto el sticker suena, máx. ${MAX_SOUND_SECONDS} s)\n\n> Ejemplo: *${usedPrefix + command} -c -blur Pack | Autor*`;
         return sock.reply(msg.chat, helpText, msg);
-      }      
+      }
       const quoted = msg.quoted || msg;
       const mime = (quoted.msg || quoted).mimetype || '';
       let user = db.getUser(msg.sender);
@@ -80,38 +95,40 @@ export default {
         const media = { mimetype: 'webp', data: webpBuffer };
         const metadata = { packname: pack, author: author, categories: [''] };
         const stickerPath = await writeExif(media, metadata);
+        const stickerData = Buffer.isBuffer(stickerPath) ? stickerPath : fs.readFileSync(stickerPath);
         try {
           if (audioPath) {
-            const upload = sock.waUploadToServer.bind(sock);
-            const mediaOptions = { upload, jid: msg.chat, logger: sock.logger };
-            const audioBuf = fs.readFileSync(audioPath);
-            const content = await prepareWAMessageMedia({ sticker: fs.readFileSync(stickerPath) }, mediaOptions);
-            const audio = await prepareWAMessageMedia({ audio: audioBuf, mimetype: 'audio/ogg; codecs=opus' }, mediaOptions);
-            const waveform = Buffer.alloc(64);
-            for (let i = 0; i < waveform.length; i++) waveform[i] = 18 + ((audioBuf[(i * 19 + 7) % audioBuf.length] || 0) % 76);
-            audio.audioMessage.seconds = Math.max(1, Math.min(MAX_SOUND_SECONDS, Math.round(await getDuration(audioPath)) || 5));
-            audio.audioMessage.ptt = true;
-            audio.audioMessage.waveform = waveform;
-            content.stickerMessage.isAnimated = true;
-            content.stickerMessage.audioMessage = audio.audioMessage;
-            // WhatsApp envía los stickers con audio envueltos en audioStickerMessage (campo 134)
-            patchAudioStickerProtocol();
-            const payload = { ...content, audioStickerMessage: { message: content }, messageContextInfo: { messageSecret: crypto.randomBytes(32) } };
-            console.log(`[sticker-audio] sending wrapped: seconds=${audio.audioMessage.seconds} fileLength=${audio.audioMessage.fileLength} hasUrl=${!!(audio.audioMessage.url || audio.audioMessage.directPath)}`);
-            const sentId = `3EB0${crypto.randomBytes(9).toString('hex').toUpperCase()}`;
-            // Diagnóstico: registra la respuesta del servidor de WhatsApp a este envío
-            const onAck = (node) => { if (node?.attrs?.id === sentId) console.log(`[sticker-audio] ack ${JSON.stringify(node.attrs)}`); };
-            const onUpdate = (updates) => { for (const u of updates || []) if (u?.key?.id === sentId) console.log(`[sticker-audio] update ${JSON.stringify(u.update)}`); };
-            try { sock.ws.on('CB:ack,class:message', onAck); } catch {}
-            sock.ev.on('messages.update', onUpdate);
-            setTimeout(() => { try { sock.ws.off('CB:ack,class:message', onAck); } catch {} sock.ev.off('messages.update', onUpdate); }, 60000);
-            await sock.relayMessage(msg.chat, payload, { messageId: sentId });
-            console.log(`[sticker-audio] relayed id=${sentId} to=${msg.chat}`);
+            try {
+              const upload = sock.waUploadToServer.bind(sock);
+              const mediaOptions = { upload, jid: msg.chat, logger: sock.logger };
+              const audioBuf = fs.readFileSync(audioPath);
+              const content = await prepareWAMessageMedia({ sticker: stickerData }, mediaOptions);
+              const audio = await prepareWAMessageMedia({ audio: audioBuf, mimetype: 'audio/ogg; codecs=opus' }, mediaOptions);
+              const waveform = Buffer.alloc(64);
+              for (let i = 0; i < waveform.length; i++) waveform[i] = 18 + ((audioBuf[(i * 19 + 7) % audioBuf.length] || 0) % 76);
+              audio.audioMessage.seconds = Math.max(1, Math.min(MAX_SOUND_SECONDS, Math.round(await getDuration(audioPath)) || 5));
+              audio.audioMessage.ptt = true;
+              audio.audioMessage.waveform = waveform;
+              content.stickerMessage.isAnimated = true;
+              content.stickerMessage.audioMessage = audio.audioMessage;
+              patchAudioStickerProtocol();
+              const payload = { ...content, audioStickerMessage: { message: content }, messageContextInfo: { messageSecret: crypto.randomBytes(32) } };
+              const sentId = `3EB0${crypto.randomBytes(9).toString('hex').toUpperCase()}`;
+              const onAck = (node) => { if (node?.attrs?.id === sentId) console.log(`[sticker-audio] ack ${JSON.stringify(node.attrs)}`); };
+              const onUpdate = (updates) => { for (const u of updates || []) if (u?.key?.id === sentId) console.log(`[sticker-audio] update ${JSON.stringify(u.update)}`); };
+              try { sock.ws.on('CB:ack,class:message', onAck); } catch {}
+              sock.ev.on('messages.update', onUpdate);
+              setTimeout(() => { try { sock.ws.off('CB:ack,class:message', onAck); } catch {} sock.ev.off('messages.update', onUpdate); }, 60000);
+              await sock.relayMessage(msg.chat, payload, { messageId: sentId });
+            } catch {
+              // Si el protocolo custom de sticker con audio falla en Baileys oficial, envía el sticker animado normal
+              await sock.sendMessage(msg.chat, { sticker: stickerData }, { quoted: msg });
+            }
           } else {
-            await sock.sendMessage(msg.chat, { sticker: { url: stickerPath } }, { quoted: msg });
+            await sock.sendMessage(msg.chat, { sticker: stickerData }, { quoted: msg });
           }
         } finally {
-          fs.unlinkSync(stickerPath);
+          if (typeof stickerPath === 'string' && fs.existsSync(stickerPath)) fs.unlinkSync(stickerPath);
           if (audioPath && fs.existsSync(audioPath)) fs.unlinkSync(audioPath);
         }
       };
@@ -131,15 +148,9 @@ export default {
       };
       const processWithFFmpeg = async (inputPath, isVideo = false, withSound = false) => {
         const audioPath = withSound && !noSound ? await extractAudio(inputPath) : null;
-        console.log(`[sticker-audio] withSound=${withSound} noSound=${noSound} audioExtracted=${!!audioPath}`);
         const outputPath = `./tmp/sticker-${Date.now()}.webp`;
         const vf = buildFFmpegFilters(effects);
-        let args = [];
-        if (isVideo) {
-          args = ['-y', '-i', inputPath, '-vf', vf, '-an', '-fps_mode', 'passthrough', '-c:v', 'libwebp_anim', '-preset', 'picture', '-compression_level', '6', '-q:v', '70', '-loop', '0', outputPath];
-        } else {
-          args = ['-y', '-i', inputPath, '-vf', vf, '-an', '-fps_mode', 'passthrough', '-c:v', 'libwebp_anim', '-preset', 'picture', '-compression_level', '6', '-q:v', '70', '-loop', '0', outputPath];
-        }
+        const args = ['-y', '-i', inputPath, '-vf', vf, '-an', '-fps_mode', 'passthrough', '-c:v', 'libwebp_anim', '-preset', 'picture', '-compression_level', '6', '-q:v', '70', '-loop', '0', outputPath];
         const runFfmpeg = (a) => new Promise((resolve, reject) => {
           const p = spawn(ffmpegPath, a, { stdio: ['ignore', 'pipe', 'pipe'] });
           let err = '';
@@ -152,69 +163,80 @@ export default {
         });
         let data;
         if (audioPath) {
-          // Los stickers con audio deben pesar poco (WhatsApp descarta los grandes) y durar lo mismo que el audio (hasta MAX_SOUND_SECONDS)
           const attempts = [[15, 50], [15, 40], [12, 32], [10, 24], [8, 16], [6, 10], [6, 6], [5, 4], [4, 2]];
           for (const [fps, q] of attempts) {
             await runFfmpeg(['-y', '-i', inputPath, '-t', String(MAX_SOUND_SECONDS), '-vf', `fps=${fps},${vf}`, '-an', '-c:v', 'libwebp_anim', '-preset', 'picture', '-compression_level', '6', '-q:v', String(q), '-loop', '0', outputPath]);
             data = fs.readFileSync(outputPath);
-            console.log(`[sticker-audio] sticker webp fps=${fps} q=${q} size=${data.length}`);
             if (data.length <= 800 * 1024) break;
           }
         } else {
           await runFfmpeg(args);
           data = fs.readFileSync(outputPath);
         }
-        fs.unlinkSync(outputPath);
+        if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
         await sendWebpWithExif(data, audioPath);
       };
       const isAnimatedWebp = (buffer) => {
         if (!Buffer.isBuffer(buffer) || buffer.length < 32) return false;
         return buffer.indexOf(Buffer.from('ANIM')) !== -1 || buffer.indexOf(Buffer.from('ANMF')) !== -1;
       };
-      const handleWebpBuffer = async (buffer) => {
+      const handleWebpBuffer = async (rawBuffer) => {
+        const buffer = await ensureBuffer(rawBuffer);
         const animated = isAnimatedWebp(buffer);
         const inputPath = `./tmp/in-${Date.now()}.webp`;
         fs.writeFileSync(inputPath, buffer);
-        if (animated && effects.length > 0) {
-          try {
-            const gifPath = await convertToGif(inputPath);
-            await processWithFFmpeg(gifPath, true);
-            fs.unlinkSync(gifPath);
-          } catch (e) {
+        try {
+          if (animated && effects.length > 0) {
+            try {
+              const gifPath = await convertToGif(inputPath);
+              try {
+                await processWithFFmpeg(gifPath, true);
+              } finally {
+                if (fs.existsSync(gifPath)) fs.unlinkSync(gifPath);
+              }
+            } catch {
+              await sendWebpWithExif(buffer);
+            }
+          } else if (animated && effects.length === 0) {
             await sendWebpWithExif(buffer);
+          } else {
+            await processWithFFmpeg(inputPath);
           }
-        } else if (animated && effects.length === 0) {
-          await sendWebpWithExif(buffer);
-        } else {
-          await processWithFFmpeg(inputPath);
+        } finally {
+          if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
         }
-        fs.unlinkSync(inputPath);
       };
       if (/image/.test(mime) || /webp/.test(mime)) {
-        let buffer = await quoted.download();
+        const buffer = await ensureBuffer(await quoted.download());
         if (/webp/.test(mime)) {
           await handleWebpBuffer(buffer);
         } else {
           const ext = /png/i.test(mime) ? 'png' : /jpe?g/i.test(mime) ? 'jpg' : /gif/i.test(mime) ? 'gif' : 'img';
           const inputPath = `./tmp/in-${Date.now()}.${ext}`;
           fs.writeFileSync(inputPath, buffer);
-          await processWithFFmpeg(inputPath, /gif/i.test(mime));
-          fs.unlinkSync(inputPath);
+          try {
+            await processWithFFmpeg(inputPath, /gif/i.test(mime));
+          } finally {
+            if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
+          }
         }
       } else if (/video/.test(mime)) {
         if ((quoted.msg || quoted).seconds > Math.max(20, MAX_SOUND_SECONDS)) {
           return msg.reply('《✧》 El video no puede ser muy largo');
-        }        
-        let buffer = await quoted.download();
+        }
+        const buffer = await ensureBuffer(await quoted.download());
         const inputPath = `./tmp/video-${Date.now()}.mp4`;
         fs.writeFileSync(inputPath, buffer);
-        await processWithFFmpeg(inputPath, true, true);
-        fs.unlinkSync(inputPath);
+        try {
+          await processWithFFmpeg(inputPath, true, true);
+        } finally {
+          if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
+        }
       } else if (urlArg) {
-        const url = urlArg;        
+        const url = urlArg;
         if (!url.match(/\.(jpe?g|png|gif|webp|mp4|mov|avi|mkv|webm)(\?.*)?$/i)) {
           return sock.reply(msg.chat, '《✧》 La URL debe ser de una imagen (jpg, png, gif, webp) o video (mp4, mov, avi, mkv, webm)', msg);
-        }        
+        }
         const response = await fetch(url);
         if (!response.ok) return sock.reply(msg.chat, '《✧》 No pude descargar ese archivo desde la URL.', msg);
         const buffer = Buffer.from(await response.arrayBuffer());
@@ -224,13 +246,19 @@ export default {
           const ext = url.match(/\.gif/i) ? 'gif' : 'img';
           const inputPath = `./tmp/url-${Date.now()}.${ext}`;
           fs.writeFileSync(inputPath, buffer);
-          await processWithFFmpeg(inputPath, /gif/i.test(url));
-          fs.unlinkSync(inputPath);
+          try {
+            await processWithFFmpeg(inputPath, /gif/i.test(url));
+          } finally {
+            if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
+          }
         } else if (url.match(/\.(mp4|mov|avi|mkv|webm)(\?.*)?$/i)) {
           const inputPath = `./tmp/urlvid-${Date.now()}.mp4`;
           fs.writeFileSync(inputPath, buffer);
-          await processWithFFmpeg(inputPath, true, true);
-          fs.unlinkSync(inputPath);
+          try {
+            await processWithFFmpeg(inputPath, true, true);
+          } finally {
+            if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
+          }
         }
       } else {
         return sock.reply(msg.chat, `《✧》 Por favor, envía una imagen, video, sticker o URL para hacer un sticker.\n> Usa *${usedPrefix + command} -list* para ver formas y efectos`, msg);
@@ -251,7 +279,6 @@ const buildFFmpegFilters = (effects, isVideo = false) => {
   const filters = [];
   const shape = effects.find(e => e.type === 'shape')?.value;
   const effectList = effects.filter(e => e.type === 'effect').map(e => e.value);
-  // Por defecto rellena todo el cuadrado (recorta lo que sobra); '-i' (contain) mantiene la imagen entera con bordes transparentes
   if (shape !== 'contain') {
     filters.push(`scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H}`);
   } else {
@@ -280,7 +307,7 @@ const buildFFmpegFilters = (effects, isVideo = false) => {
   if (shape && !['cover', 'contain', 'mirror', 'border', 'frame'].includes(shape)) {
     const cx = W/2;
     const cy = H/2;
-    const r = Math.min(W, H)/2;    
+    const r = Math.min(W, H)/2;
     let alphaExpr = '';
     switch (shape) {
       case 'circle': alphaExpr = `if(lte((X-${cx})*(X-${cx})+(Y-${cy})*(Y-${cy}),${r*r}),255,0)`; break;
