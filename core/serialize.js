@@ -187,6 +187,26 @@ export async function getBuffer(url, options = {}) {
   } catch (e) { throw e; }
 }
 
+async function toBuffer(p) {
+  if (!p) return Buffer.alloc(0);
+  if (Buffer.isBuffer(p)) return p;
+  if (p instanceof Uint8Array) return Buffer.from(p);
+  if (p instanceof ArrayBuffer) return Buffer.from(new Uint8Array(p));
+  if (typeof p === 'object' && (typeof p[Symbol.asyncIterator] === 'function' || typeof p.pipe === 'function')) {
+    const chunks = [];
+    for await (const chunk of p) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  }
+  if (typeof p === 'string') {
+    if (/^data:.*?\/.*?;base64,/i.test(p)) return Buffer.from(p.split(',')[1], 'base64');
+    if (/^https?:\/\//.test(p)) return Buffer.from(await getBuffer(p));
+    if (fs.existsSync(p)) return fs.readFileSync(p);
+  }
+  return Buffer.alloc(0);
+}
+
 export async function smsg(sock, msg, store) {
   const botId = sock?.user?.id.split(':')[0] + '@s.whatsapp.net' || '';
   const botSetting = db.getSettings(botId);
@@ -201,16 +221,15 @@ export async function smsg(sock, msg, store) {
     };
   }
   patchGroupMetadata(sock);
+  sock.toBuffer = toBuffer;
   if (!sock.downloadMediaMessage) {
-  sock.downloadMediaMessage = async (message) => {
-    const m = message.msg || message;
-    const mime = m.mimetype || '';
-    const messageType = (message.type || mime.split('/')[0]).replace(/Message/gi, '');
-    const stream = await downloadContentFromMessage(m, messageType);
-    let buffer = Buffer.from([]);
-    for await (const chunk of stream) buffer = Buffer.concat([buffer, chunk]);
-    return buffer;
-  };
+    sock.downloadMediaMessage = async (message) => {
+      const m = message.msg || message;
+      const mime = m.mimetype || '';
+      const messageType = (message.type || mime.split('/')[0]).replace(/Message/gi, '');
+      const stream = await downloadContentFromMessage(m, messageType);
+      return await toBuffer(stream);
+    };
   }
   if (!msg) return msg;
   if (msg.key) {
@@ -313,7 +332,7 @@ export async function smsg(sock, msg, store) {
       msg.getQuotedObj = async () => {
         if (!msg.quoted.id) return false;
         const q = store ? await store.loadMessage(msg.chat, msg.quoted.id).catch(() => null) : null;
-        return await exports.smsg(sock, q);
+        return await smsg(sock, q, store);
       };
       msg.quoted.download = () => sock.downloadMediaMessage(msg.quoted);
       msg.quoted.delete = () => {
@@ -322,7 +341,7 @@ export async function smsg(sock, msg, store) {
     }
   }
   msg.download = () => sock.downloadMediaMessage(msg);
-  msg.copy = () => exports.smsg(sock, proto.WebMessageInfo.fromObject(proto.WebMessageInfo.toObject(msg)));
+  msg.copy = () => smsg(sock, proto.WebMessageInfo.fromObject(proto.WebMessageInfo.toObject(msg)), store);
   msg.react = (u) => sock.sendMessage(msg.chat, { react: { text: u, key: msg.key } });
   msg.copyNForward = (jid = msg.chat, forceForward = false, options = {}) => sock.copyNForward(jid, msg, forceForward, options);
 
@@ -354,129 +373,126 @@ export async function smsg(sock, msg, store) {
   };
 
   if (!sock.parseMention) {
-  sock.parseMention = async (text) => {
-    return [...text.matchAll(/@([0-9]{5,16}|0)/g)].map((v) => v[1] + '@s.whatsapp.net');
-  };
+    sock.parseMention = async (text) => {
+      return [...text.matchAll(/@([0-9]{5,16}|0)/g)].map((v) => v[1] + '@s.whatsapp.net');
+    };
   }
-  
+
   if (!sock.sendImageAsSticker) {
-  sock.sendImageAsSticker = async (jid, p, quoted, options = {}) => {
-    const buff = Buffer.isBuffer(p) ? p : /^data:.*?\/.*?;base64,/i.test(p) ? Buffer.from(p.split`,`[1], 'base64') : /^https?:\/\//.test(p) ? await getBuffer(p) : fs.existsSync(p) ? fs.readFileSync(p) : Buffer.alloc(0);
-    const buffer = (options?.packname || options?.author) ? await writeExifImg(buff, options) : await imageToWebp(buff);
-    await sock.sendMessage(jid, { sticker: { url: buffer }, ...options }, { quoted });
-    return buffer;
-  };
+    sock.sendImageAsSticker = async (jid, p, quoted, options = {}) => {
+      const buff = await toBuffer(p);
+      const buffer = (options?.packname || options?.author) ? await writeExifImg(buff, options) : await imageToWebp(buff);
+      await sock.sendMessage(jid, { sticker: { url: buffer }, ...options }, { quoted });
+      return buffer;
+    };
   }
 
   if (!sock.sendVideoAsSticker) {
-  sock.sendVideoAsSticker = async (jid, p, quoted, options = {}) => {
-    const buff = Buffer.isBuffer(p) ? p : /^data:.*?\/.*?;base64,/i.test(p) ? Buffer.from(p.split`,`[1], 'base64') : /^https?:\/\//.test(p) ? await getBuffer(p) : fs.existsSync(p) ? fs.readFileSync(p) : Buffer.alloc(0);
-    const buffer = (options?.packname || options?.author) ? await writeExifVid(buff, options) : await videoToWebp(buff);
-    await sock.sendMessage(jid, { sticker: { url: buffer }, ...options }, { quoted });
-    return buffer;
-  };
+    sock.sendVideoAsSticker = async (jid, p, quoted, options = {}) => {
+      const buff = await toBuffer(p);
+      const buffer = (options?.packname || options?.author) ? await writeExifVid(buff, options) : await videoToWebp(buff);
+      await sock.sendMessage(jid, { sticker: { url: buffer }, ...options }, { quoted });
+      return buffer;
+    };
   }
 
   if (!sock.sendFile) {
-  sock.sendFile = async (jid, p, filename = 'file', caption = '', quoted = null, ptt = false, options = {}) => {
-    let buffer;
-    if (Buffer.isBuffer(p)) buffer = p;
-    else if (/^https?:\/\//.test(p)) buffer = await getBuffer(p);
-    else if (fs.existsSync(p)) buffer = fs.readFileSync(p);
-    else throw new Error('Ruta o buffer inválido');
-    const type = (await FileType.fromBuffer(buffer)) ?? { mime: 'application/octet-stream', ext: 'bin' };
-    const mimetype = options.mimetype ?? type.mime;
-    let mtype = 'document';
-    if (/webp/i.test(type.mime)) mtype = 'sticker';
-    else if (/image/i.test(type.mime)) mtype = 'image';
-    else if (/video/i.test(type.mime)) mtype = 'video';
-    else if (/audio/i.test(type.mime)) mtype = 'audio';
-    if (options.asDocument) mtype = 'document';
-    const clean = { ...options };
-    ;['asDocument', 'asSticker', 'asImage', 'asVideo'].forEach(k => delete clean[k]);
-    return sock.sendMessage(jid, { ...clean, caption, ptt, [mtype]: buffer, mimetype, fileName: filename }, { quoted });
-  };
+    sock.sendFile = async (jid, p, filename = 'file', caption = '', quoted = null, ptt = false, options = {}) => {
+      const buffer = await toBuffer(p);
+      if (!buffer || !buffer.length) throw new Error('Ruta o buffer inválido');
+      const type = (await FileType.fromBuffer(buffer)) ?? { mime: 'application/octet-stream', ext: 'bin' };
+      const mimetype = options.mimetype ?? type.mime;
+      let mtype = 'document';
+      if (/webp/i.test(type.mime)) mtype = 'sticker';
+      else if (/image/i.test(type.mime)) mtype = 'image';
+      else if (/video/i.test(type.mime)) mtype = 'video';
+      else if (/audio/i.test(type.mime)) mtype = 'audio';
+      if (options.asDocument) mtype = 'document';
+      const clean = { ...options };
+      ;['asDocument', 'asSticker', 'asImage', 'asVideo'].forEach(k => delete clean[k]);
+      return sock.sendMessage(jid, { ...clean, caption, ptt, [mtype]: buffer, mimetype, fileName: filename }, { quoted });
+    };
   }
 
   if (!sock.sendAlbumMessage) {
-  sock.sendAlbumMessage = async (jid, medias, options = {}) => {
-    if (typeof jid !== 'string') throw new TypeError(`jid must be string, received: ${jid}`);
-    if (!Array.isArray(medias) || medias.length < 2) throw new RangeError('Minimum 2 media required');
-    for (const media of medias) {
-      if (!media.type || (media.type !== 'image' && media.type !== 'video')) throw new TypeError(`Invalid media type: ${media.type}`);
-      if (!media.data || (!media.data.url && !Buffer.isBuffer(media.data))) throw new TypeError(`Invalid media data`);
-    }
-    const caption = options.text || options.caption || '';
-    const delayMs = !isNaN(options.delay) ? options.delay : 500;
-    delete options.text; delete options.caption; delete options.delay;
-    const album = generateWAMessageFromContent(jid, { messageContextInfo: {}, albumMessage: { expectedImageCount: medias.filter(m => m.type === 'image').length, expectedVideoCount: medias.filter(m => m.type === 'video').length, ...(options.quoted ? { contextInfo: { remoteJid: options.quoted.key.remoteJid, fromMe: options.quoted.key.fromMe, stanzaId: options.quoted.key.id, participant: options.quoted.key.participant || options.quoted.key.remoteJid, quotedMessage: options.quoted.message } } : {}) } }, {});
-    await sock.relayMessage(album.key.remoteJid, album.message, { messageId: album.key.id });
-    for (let i = 0; i < medias.length; i++) {
-      const { type, data, caption } = medias[i];
-      const mediaMsg = await generateWAMessage(album.key.remoteJid, { [type]: data, ...(caption ? { caption } : {}) }, { upload: sock.waUploadToServer });
-      mediaMsg.message.messageContextInfo = { messageAssociation: { associationType: 1, parentMessageKey: album.key } };
-      await sock.relayMessage(mediaMsg.key.remoteJid, mediaMsg.message, { messageId: mediaMsg.key.id });
-      await delay(delayMs);
-    }
-    return album;
-  };
-  }
-  
-  if (!sock.sendCodeMessage) {
-  sock.sendCodeMessage = async (jid, filename, code, quoted, tableData) => {
-    const KEYWORDS = new Set(['break','case','catch','class','const','continue','debugger','default','delete','do','else','export','extends','false','finally','for','function','if','import','in','instanceof','let','new','null','return','super','switch','this','throw','true','try','typeof','var','void','while','with','yield','async','await','static']);
-    const METHOD_NAMES = new Set(['log','parse','stringify','from','toString','readFileSync','existsSync','statSync','resolve','join','randomUUID','randomBytes','startsWith','replace','trim','isFile','relayMessage','sendMessage']);
-    function tokenize(src) {
-      const tokens = [];
-      let i = 0;
-      const push = (content, type = 'DEFAULT') => { if (content) tokens.push({ content, type }); };
-      while (i < src.length) {
-        const ch = src[i];
-        const rest = src.slice(i);
-        if (rest.startsWith('//')) { let j = i + 2; while (j < src.length && src[j] !== '\n') j++; push(src.slice(i, j), 'DEFAULT'); i = j; continue; }
-        if (rest.startsWith('/*')) { let j = i + 2; while (j < src.length - 1 && !(src[j] === '*' && src[j + 1] === '/')) j++; j = Math.min(j + 2, src.length); push(src.slice(i, j), 'DEFAULT'); i = j; continue; }
-        if (ch === "'" || ch === '"' || ch === '`') {
-          const quote = ch; let j = i + 1, escaped = false;
-          while (j < src.length) { const c = src[j]; if (escaped) escaped = false; else if (c === '\\') escaped = true; else if (c === quote) { j++; break; } j++; }
-          push(src.slice(i, j), 'STR'); i = j; continue;
-        }
-        if (/[0-9]/.test(ch)) { let j = i + 1; while (j < src.length && /[0-9._]/.test(src[j])) j++; push(src.slice(i, j), 'NUMBER'); i = j; continue; }
-        if (/[A-Za-z_$]/.test(ch)) {
-          let j = i + 1; while (j < src.length && /[A-Za-z0-9_$]/.test(src[j])) j++;
-          const word = src.slice(i, j); const next = src[j] || '', prev = src[i - 1] || '';
-          if (KEYWORDS.has(word)) push(word, 'KEYWORD');
-          else if ((METHOD_NAMES.has(word) || next === '(') && prev === '.') push(word, 'METHOD');
-          else if (METHOD_NAMES.has(word) && next === '(') push(word, 'METHOD');
-          else push(word, 'DEFAULT');
-          i = j; continue;
-        }
-        push(ch, 'DEFAULT'); i++;
+    sock.sendAlbumMessage = async (jid, medias, options = {}) => {
+      if (typeof jid !== 'string') throw new TypeError(`jid must be string, received: ${jid}`);
+      if (!Array.isArray(medias) || medias.length < 2) throw new RangeError('Minimum 2 media required');
+      for (const media of medias) {
+        if (!media.type || (media.type !== 'image' && media.type !== 'video')) throw new TypeError(`Invalid media type: ${media.type}`);
+        if (!media.data || (!media.data.url && !Buffer.isBuffer(media.data))) throw new TypeError(`Invalid media data`);
       }
-      const merged = [];
-      for (const token of tokens) { const last = merged[merged.length - 1]; if (last?.type === 'DEFAULT' && token.type === 'DEFAULT') last.content += token.content; else merged.push({ ...token }); }
-      return merged;
-    }
-    const codeBlocks = Array.isArray(code) ? code : tokenize(String(code));
-    const sections = [];
-    const submessages = [];
-    sections.push({ view_model: { primitive: { text: filename, __typename: 'GenAIMarkdownTextUXPrimitive' }, __typename: 'GenAISingleLayoutViewModel' } });
-    if (tableData) {
-      const tableRows = [{ items: tableData.headers, isHeading: true }, ...tableData.rows.map(r => ({ items: r.map(String) }))];
-      submessages.push({ messageType: 4, tableMetadata: { title: tableData.title, rows: tableRows } });
-      sections.push({ view_model: { primitive: { title: tableData.title, rows: tableRows.map(row => ({ is_header: row.isHeading ?? false, cells: row.items, markdown_cells: [] })), __typename: 'GenATableUXPrimitive' }, __typename: 'GenAISingleLayoutViewModel' } });
-    }
-    sections.push({ view_model: { primitive: { language: 'javascript', code_blocks: codeBlocks, __typename: 'GenAICodeUXPrimitive' }, __typename: 'GenAISingleLayoutViewModel' } });
-    const payload = { response_id: crypto.randomUUID(), sections };
-    const content = { messageContextInfo: { threadId: [], deviceListMetadata: { senderKeyIndexes: [], recipientKeyIndexes: [], recipientKeyHash: '', recipientTimestamp: Math.floor(Date.now() / 1000) }, deviceListMetadataVersion: 2, messageSecret: crypto.randomBytes(32).toString('base64') }, botForwardedMessage: { message: { richResponseMessage: { submessages, messageType: 1, unifiedResponse: { data: Buffer.from(JSON.stringify(payload), 'utf8').toString('base64') }, contextInfo: { mentionedJid: [], groupMentions: [], statusAttributions: [], forwardingScore: 2, isForwarded: true, forwardedAiBotMessageInfo: { botJid: '259786046210223@bot' }, forwardOrigin: 4, botMessageSharingInfo: { botEntryPointOrigin: 1, forwardScore: 2 } } } } } };
-    return sock.relayMessage(jid, content, {});
-  };
+      const caption = options.text || options.caption || '';
+      const delayMs = !isNaN(options.delay) ? options.delay : 500;
+      delete options.text; delete options.caption; delete options.delay;
+      const album = generateWAMessageFromContent(jid, { messageContextInfo: {}, albumMessage: { expectedImageCount: medias.filter(m => m.type === 'image').length, expectedVideoCount: medias.filter(m => m.type === 'video').length, ...(options.quoted ? { contextInfo: { remoteJid: options.quoted.key.remoteJid, fromMe: options.quoted.key.fromMe, stanzaId: options.quoted.key.id, participant: options.quoted.key.participant || options.quoted.key.remoteJid, quotedMessage: options.quoted.message } } : {}) } }, {});
+      await sock.relayMessage(album.key.remoteJid, album.message, { messageId: album.key.id });
+      for (let i = 0; i < medias.length; i++) {
+        const { type, data, caption } = medias[i];
+        const mediaMsg = await generateWAMessage(album.key.remoteJid, { [type]: data, ...(caption ? { caption } : {}) }, { upload: sock.waUploadToServer });
+        mediaMsg.message.messageContextInfo = { messageAssociation: { associationType: 1, parentMessageKey: album.key } };
+        await sock.relayMessage(mediaMsg.key.remoteJid, mediaMsg.message, { messageId: mediaMsg.key.id });
+        await delay(delayMs);
+      }
+      return album;
+    };
   }
-  
+
+  if (!sock.sendCodeMessage) {
+    sock.sendCodeMessage = async (jid, filename, code, quoted, tableData) => {
+      const KEYWORDS = new Set(['break','case','catch','class','const','continue','debugger','default','delete','do','else','export','extends','false','finally','for','function','if','import','in','instanceof','let','new','null','return','super','switch','this','throw','true','try','typeof','var','void','while','with','yield','async','await','static']);
+      const METHOD_NAMES = new Set(['log','parse','stringify','from','toString','readFileSync','existsSync','statSync','resolve','join','randomUUID','randomBytes','startsWith','replace','trim','isFile','relayMessage','sendMessage']);
+      function tokenize(src) {
+        const tokens = [];
+        let i = 0;
+        const push = (content, type = 'DEFAULT') => { if (content) tokens.push({ content, type }); };
+        while (i < src.length) {
+          const ch = src[i];
+          const rest = src.slice(i);
+          if (rest.startsWith('//')) { let j = i + 2; while (j < src.length && src[j] !== '\n') j++; push(src.slice(i, j), 'DEFAULT'); i = j; continue; }
+          if (rest.startsWith('/*')) { let j = i + 2; while (j < src.length - 1 && !(src[j] === '*' && src[j + 1] === '/')) j++; j = Math.min(j + 2, src.length); push(src.slice(i, j), 'DEFAULT'); i = j; continue; }
+          if (ch === "'" || ch === '"' || ch === '`') {
+            const quote = ch; let j = i + 1, escaped = false;
+            while (j < src.length) { const c = src[j]; if (escaped) escaped = false; else if (c === '\\') escaped = true; else if (c === quote) { j++; break; } j++; }
+            push(src.slice(i, j), 'STR'); i = j; continue;
+          }
+          if (/[0-9]/.test(ch)) { let j = i + 1; while (j < src.length && /[0-9._]/.test(src[j])) j++; push(src.slice(i, j), 'NUMBER'); i = j; continue; }
+          if (/[A-Za-z_$]/.test(ch)) {
+            let j = i + 1; while (j < src.length && /[A-Za-z0-9_$]/.test(src[j])) j++;
+            const word = src.slice(i, j); const next = src[j] || '', prev = src[i - 1] || '';
+            if (KEYWORDS.has(word)) push(word, 'KEYWORD');
+            else if ((METHOD_NAMES.has(word) || next === '(') && prev === '.') push(word, 'METHOD');
+            else if (METHOD_NAMES.has(word) && next === '(') push(word, 'METHOD');
+            else push(word, 'DEFAULT');
+            i = j; continue;
+          }
+          push(ch, 'DEFAULT'); i++;
+        }
+        const merged = [];
+        for (const token of tokens) { const last = merged[merged.length - 1]; if (last?.type === 'DEFAULT' && token.type === 'DEFAULT') last.content += token.content; else merged.push({ ...token }); }
+        return merged;
+      }
+      const codeBlocks = Array.isArray(code) ? code : tokenize(String(code));
+      const sections = [];
+      const submessages = [];
+      sections.push({ view_model: { primitive: { text: filename, __typename: 'GenAIMarkdownTextUXPrimitive' }, __typename: 'GenAISingleLayoutViewModel' } });
+      if (tableData) {
+        const tableRows = [{ items: tableData.headers, isHeading: true }, ...tableData.rows.map(r => ({ items: r.map(String) }))];
+        submessages.push({ messageType: 4, tableMetadata: { title: tableData.title, rows: tableRows } });
+        sections.push({ view_model: { primitive: { title: tableData.title, rows: tableRows.map(row => ({ is_header: row.isHeading ?? false, cells: row.items, markdown_cells: [] })), __typename: 'GenATableUXPrimitive' }, __typename: 'GenAISingleLayoutViewModel' } });
+      }
+      sections.push({ view_model: { primitive: { language: 'javascript', code_blocks: codeBlocks, __typename: 'GenAICodeUXPrimitive' }, __typename: 'GenAISingleLayoutViewModel' } });
+      const payload = { response_id: crypto.randomUUID(), sections };
+      const content = { messageContextInfo: { threadId: [], deviceListMetadata: { senderKeyIndexes: [], recipientKeyIndexes: [], recipientKeyHash: '', recipientTimestamp: Math.floor(Date.now() / 1000) }, deviceListMetadataVersion: 2, messageSecret: crypto.randomBytes(32).toString('base64') }, botForwardedMessage: { message: { richResponseMessage: { submessages, messageType: 1, unifiedResponse: { data: Buffer.from(JSON.stringify(payload), 'utf8').toString('base64') }, contextInfo: { mentionedJid: [], groupMentions: [], statusAttributions: [], forwardingScore: 2, isForwarded: true, forwardedAiBotMessageInfo: { botJid: '259786046210223@bot' }, forwardOrigin: 4, botMessageSharingInfo: { botEntryPointOrigin: 1, forwardScore: 2 } } } } } };
+      return sock.relayMessage(jid, content, {});
+    };
+  }
+
   if (!sock.reply) {
-  sock.reply = async (jid, text = '', quoted, options) => {
-    return Buffer.isBuffer(text) ? sock.sendFile(jid, text, 'file', '', quoted, false, options) : sock.sendMessage(jid, { ...options, text }, { quoted, ...options });
-  };
+    sock.reply = async (jid, text = '', quoted, options) => {
+      return Buffer.isBuffer(text) ? sock.sendFile(jid, text, 'file', '', quoted, false, options) : sock.sendMessage(jid, { ...options, text }, { quoted, ...options });
+    };
   }
-  
+
   return msg;
 }
