@@ -222,7 +222,8 @@ export async function smsg(sock, msg, store) {
   }
   patchGroupMetadata(sock);
   sock.toBuffer = toBuffer;
-  if (!sock.downloadMediaMessage) {
+  if (!sock.downloadMediaMessagePatched) {
+    sock.downloadMediaMessagePatched = true;
     sock.downloadMediaMessage = async (message) => {
       const m = message.msg || message;
       const mime = m.mimetype || '';
